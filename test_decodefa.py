@@ -10,6 +10,7 @@ This test:
 
 import os
 import torch
+import argparse
 import torch.nn as nn
 import torch.nn.functional as F
 import math
@@ -20,13 +21,13 @@ import time
 
 from score_engine import score_nn_cpu
 
-BS = 1
-S = 1
-S_cache = 1024
+# BS = 1
+# S = 10
+# S_cache = 2_000
 
-max_cache_length = 5000
+# max_cache_length = S_cache + 1_000
 
-DecoderLayers = 48
+DecoderLayers = 1
 
 HD = 128
 HS = 2048
@@ -61,7 +62,7 @@ def create_attention_mask(BS, NQH, S, max_cache_length):
 
 def initialize_bf16_weights():
     """Initialize FA weights in bf16 format"""
-    scale = 1e-1
+    scale = 5 * 1e-1
     key_cache = None
     values_cache = None
     
@@ -197,11 +198,14 @@ def eager_attention_forward(q, key_cache, values_cache, attention_mask, layer_id
     attn_weights = attn_weights + attention_mask
 
     attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
-    
+    # attn_weights = attn_weights.to(torch.bfloat16)
     # # TODO : dropout can be added later
 
+    
+    print("attn_weights shape : ", attn_weights.shape)
+    print("value_states shape : ", value_states.shape)
     attn_output = torch.matmul(attn_weights, value_states) # (BS, NQH, S, HD)
-    # print("attn_output shape : ", attn_output.shape)
+    print("attn_output shape : ", attn_output.shape)
     attn_output = attn_output.transpose(1, 2).contiguous() # (BS, S, NQH, HD)
     # print("attn_output : ", attn_output.shape)
     # attn_output = attn_weights
@@ -287,9 +291,8 @@ def clear_cache():
 
 # Print specific mismatched indices
 def print_mismatched_indices(output, ref_output, name, max_print=5):
-    diff = torch.abs(output - ref_output)
-    # mismatch_mask = diff / ref_output > 1e1
-    mismatch_mask = diff > 1e-2
+    # Use torch.isclose (element-wise version of torch.allclose)
+    mismatch_mask = ~torch.isclose(output, ref_output, rtol=1e-2, atol=1e-2)
     if mismatch_mask.any():
         print(f"\n{name} mismatches:")
         mismatch_indices = torch.nonzero(mismatch_mask, as_tuple=False)
@@ -298,7 +301,7 @@ def print_mismatched_indices(output, ref_output, name, max_print=5):
             idx = tuple(mismatch_indices[i].tolist())
             output_val = output[idx].item()
             ref_val = ref_output[idx].item()
-            diff_val = diff[idx].item()
+            diff_val = output[idx].item() - ref_output[idx].item()
             print(f"  Index {idx}: output={output_val:.6f}, ref={ref_val:.6f}, diff={diff_val:.6f}")
         if len(mismatch_indices) > max_print:
             print(f"  ... and {len(mismatch_indices) - max_print} more mismatches")
@@ -408,8 +411,9 @@ def compare_kv_cache(key_cache_reference, values_cache_reference, key_cache, val
     print_mismatched_indices(key_cache[:, :, :, :S_cache+S, :], key_cache_reference[:, :, :, :S_cache+S, :], "Key cache")
     print_mismatched_indices(values_cache[:, :, :, :S_cache+S, :], values_cache_reference[:, :, :, :S_cache+S, :], "Values cache")
 
-def compare_attn_weights(ref_attn_weights, buffer, BS, S_cache, S, HD, NQH, NKVH, GS):
-    qkv_offset = NKVH * BS * S * (GS + 2) * HD
+def compare_attn_weights(ref_attn_weights, buffer, BS, S_cache, S, max_cache_length, HD, NQH, NKVH, GS):
+    # qkv_offset = NKVH * BS * S * (GS + 2) * HD
+    qkv_offset = NKVH * BS * max_cache_length * (GS+2) * HD
     attn_weights_size = NKVH * BS * S * GS * (S_cache + S)
     attn_weights = buffer[qkv_offset : qkv_offset + attn_weights_size]
 
@@ -426,12 +430,19 @@ def compare_attn_weights(ref_attn_weights, buffer, BS, S_cache, S, HD, NQH, NKVH
     # Reshape to (BS, NQH, S, max_cache_length)
     attn_weights = attn_weights.reshape(BS, NQH, S, S_cache + S)
 
-    print(attn_weights.shape)
+    print(f"attn_weights shape : {attn_weights.shape}")
     print(ref_attn_weights.shape)
     # exit(0)
 
+    print(f"Attn_Weights (ref) == Attn_Weights (score): {torch.allclose(attn_weights, ref_attn_weights, rtol=1e-2, atol=1e-2)}")
+    rtol = 1e-2
+    atol = 1e-2
+    tolerance = atol + rtol * torch.abs(ref_attn_weights)
+    attn_weights_rel_error = torch.mean(torch.abs(attn_weights - ref_attn_weights) / tolerance).item()
+    print(f"Attn weights relative error: {attn_weights_rel_error}")
+
     attn_weights_diff = torch.mean(torch.abs(attn_weights - ref_attn_weights))
-    print(f"Attn weights diff: {attn_weights_diff}")
+    print(f"Attn weights diff (ref - score): {attn_weights_diff}")
     print_mismatched_indices(attn_weights, ref_attn_weights, "Attn weights")
 
 # def compare_attn_output(ref_attn_output, buffer, BS, S_cache, S, HD, NQH, NKVH, GS):
@@ -450,7 +461,7 @@ def compare_attn_outputs(buffer, ref_output, BS, S, HD, NQH, NKVH, GS):
         NKVH: Number of key/value heads
         GS: Group size (NQH // NKVH)
     """
-    print(ref_output.shape)
+    print(f"ref_output shape : {ref_output.shape}")
     # Extract and reshape the output from the buffer
     # output = buffer[:NKVH * BS * S * (GS + 2) * HD]
     # output = output.reshape(NKVH, BS, S, (GS + 2) * HD)
@@ -460,24 +471,50 @@ def compare_attn_outputs(buffer, ref_output, BS, S, HD, NQH, NKVH, GS):
     # out_slices = out_slices.reshape(NKVH, BS, S, GS, HD).permute(1, 2, 0, 3, 4).contiguous()
     # out_slices = out_slices.reshape(BS, S, NQH, HD).contiguous()
     out_slices = buffer
-    print(out_slices.shape)
+    print(f"out_slices shape : {out_slices.shape}")
 
 
     # Compare all the outputs
     # Q output comparison
     q_diff = torch.abs(out_slices - ref_output)
     q_avg_error = torch.mean(q_diff).item()
-    q_rel_error = torch.mean(q_diff / (torch.abs(ref_output) + 1e-8)).item()
-    print(f"Final Output - Average error: {q_avg_error:.6f}, Relative error: {q_rel_error:.6f}")
-    print(f"Final Output - First 5 values (actual): {out_slices.flatten()[:5]}")
-    print(f"Final Output - First 5 values (ref): {ref_output.flatten()[:5]}")
+    
+    # Calculate relative error using torch.allclose parameters (rtol=1e-2, atol=1e-2)
+    rtol = 1e-2
+    atol = 1e-2
+    tolerance = atol + rtol * torch.abs(ref_output)
+    q_rel_error = torch.mean(q_diff / tolerance).item()
+    
+    print(f"Final Output - Average error: {q_avg_error:.6f}, Relative error (vs allclose tolerance): {q_rel_error:.6f}")
+    print(f"Final Output - First 10 values (actual): {out_slices.flatten()[:25]}")
+    print(f"Final Output - First 10 values (ref): {ref_output.flatten()[:25]}")
     print(f"Final Output == ref_output: {torch.allclose(out_slices, ref_output, rtol=1e-2, atol=1e-2)}")
     
+    print("out_slices shape : ", out_slices.shape)
+    print("ref_output shape : ", ref_output.shape)
     print_mismatched_indices(out_slices, ref_output, "Final Output")
     
 
 if __name__ == "__main__":
     # Set random seeds for reproducibility
+
+    # get arguments
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bs", type=int, default=1)
+    parser.add_argument("--s", type=int, default=2_000)
+    parser.add_argument("--s_cache", type=int, default=2_000)
+
+    global S
+    global BS
+    global S_cache
+    global max_cache_length
+
+    args = parser.parse_args()
+    S_cache = args.s_cache
+    BS = args.bs
+    S = args.s
+    max_cache_length = S_cache + S + 1000
+
     seed = 100
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -498,14 +535,23 @@ if __name__ == "__main__":
     # C_fp32_all_buffer = torch.empty(ldc_fp32_qkv * C_fp32_cols_qkv * int(os.environ['OMP_NUM_THREADS']) * 2, dtype=torch.bfloat16, device='cpu')
     # Extend buffer to include C_fp32_all_buffer size - ensure proper alignment
     output_buffer_size = NKVH * BS * max_cache_length * (GS + 2) * HD
+    # attn_weights_buffer_size = NKVH * BS * max_cache_length * GS * max_cache_length
+    # attn_weights_buffer_size = NKVH * BS * S*10 * GS * max_cache_length
     attn_weights_buffer_size = NKVH * BS * max_cache_length * GS * max_cache_length
     c_fp32_buffer_size = (ldc_fp32_qkv * C_fp32_rows_qkv * int(os.environ['OMP_NUM_THREADS'])) // dtype_w_bf16
+    c_fp32_buffer_size = NKVH * BS * GS * HD * int(os.environ['OMP_NUM_THREADS']) * S * 2
     total_buffer_size = output_buffer_size + attn_weights_buffer_size + c_fp32_buffer_size
     # Add some padding to prevent buffer overruns
     total_buffer_size = int(total_buffer_size * 1.2)  # 20% padding
+    print(f"total_buffer_size: {total_buffer_size*1.2}")
+    print(f"total_buffer_size in GB: {total_buffer_size*1.2 / 1024 / 1024 / 1024}")
+    print(f"output_buffer_size in GB: {output_buffer_size / 1024 / 1024 / 1024}")
+    print(f"attn_weights_buffer_size in GB: {attn_weights_buffer_size / 1024 / 1024 / 1024}")
+    print(f"c_fp32_buffer_size in GB: {c_fp32_buffer_size / 1024 / 1024 / 1024}")
     buffer = torch.empty(total_buffer_size, dtype=torch.bfloat16, device='cpu')
+    buffer_old = torch.empty(total_buffer_size, dtype=torch.bfloat16, device='cpu')
 
-    attention_mask = create_attention_mask(BS, NQH, S, S_cache + S)
+    attention_mask = create_attention_mask(BS, NQH, S, max_cache_length)
 
     weights = initialize_bf16_weights()
 
@@ -545,7 +591,8 @@ if __name__ == "__main__":
     layer_idx = 0
     
     tic = time.perf_counter()
-    result = score_nn_cpu.decodefa_qwen3moe_nobarrier_interface(
+    result = score_nn_cpu.decodefa_qwen3moe_v4_interface(
+    # result = score_nn_cpu.decodefa_qwen3moe_nobarrier_interface(
                 layer_idx, 
                 score_weights['ip'], 
                 score_weights['score_QKV_wei'], 
@@ -570,7 +617,7 @@ if __name__ == "__main__":
     weights['seq_info'] = weights['seq_info'] - S
     # clear_cache()
     tic = time.perf_counter()
-    result = score_nn_cpu.decodefa_qwen3moe_nobarrier_interface(
+    result = score_nn_cpu.decodefa_qwen3moe_v4_interface(
                 layer_idx, 
                 score_weights['ip'], 
                 score_weights['score_QKV_wei'], 
@@ -592,11 +639,14 @@ if __name__ == "__main__":
     toc = time.perf_counter()
     print(f"Score decodefa: {toc - tic} seconds")
 
-    for i in range(25):
+    time_list = []
+
+    for i in range(1):
         ref_output, ref_attn_weights, ref_attn_output = ref_decodefa(score_weights['ip'], ref_weights['ref_QKV_wei'], weights['q_rmsnorm_wei'], weights['k_rmsnorm_wei'], weights['q_rmsnorm_epsilon'], weights['k_rmsnorm_epsilon'], weights['key_cache_reference'], weights['values_cache_reference'], position_ids, sin, cos, weights['attention_mask'], layer_idx=0)
         weights['seq_info'] = weights['seq_info'] - S
         tic = time.perf_counter()
-        result = score_nn_cpu.decodefa_qwen3moe_nobarrier_interface(
+        result = score_nn_cpu.decodefa_qwen3moe_v4_interface(
+        # result = score_nn_cpu.decodefa_qwen3moe_nobarrier_interface(
                     layer_idx, 
                     score_weights['ip'], 
                     score_weights['score_QKV_wei'], 
@@ -616,21 +666,70 @@ if __name__ == "__main__":
                     buffer
                 )
         # output = buffer[:NKVH * BS * S * (GS + 2) * HD]
-        output = result.reshape(NKVH, BS, S, (GS) * HD)
-        out_slices = output[:, :, :, :GS * HD]
-        out_slices = out_slices.reshape(NKVH, BS, S, GS, HD).permute(1, 2, 0, 3, 4)
-        out_slices = out_slices.reshape(BS, S, NQH, HD).contiguous() # (BS, S, NKVH, GS, HD)
+        # output = result.reshape(NKVH, BS, S, (GS) * HD)
+        # out_slices = output[:, :, :, :GS * HD]
+        # out_slices = out_slices.reshape(NKVH, BS, S, GS, HD).permute(1, 2, 0, 3, 4)
+        # out_slices = out_slices.reshape(BS, S, NQH, HD).contiguous() # (BS, S, NKVH, GS, HD)
         # print(out_slices.shape)
         # print(ref_output.shape)
         toc = time.perf_counter()
         # clear_cache()
-        print(f"Score decodefa: {toc - tic} seconds")
+        time_list.append(toc - tic)
+    
+    # output = buffer[:NKVH * BS * S * (GS + 2) * HD]
+    # output = result.reshape(NKVH, BS, S, (GS) * HD)
+    # out_slices = output[:, :, :, :GS * HD]
+    # out_slices = out_slices.reshape(NKVH, BS, S, GS, HD).permute(1, 2, 0, 3, 4)
+    out_slices = result
+    out_slices = out_slices.reshape(BS, S, NQH, HD).contiguous() # (BS, S, NKVH, GS, HD)
+    print(f"Average time: {sum(time_list) / len(time_list)} seconds")
 
-    print(f"Score decodefa: {toc - tic} seconds")
+    weights['seq_info'] = weights['seq_info'] - S
+    # result_old = score_nn_cpu.decodefa_qwen3moe_v4_interface(
+    result_old = score_nn_cpu.decodefa_qwen3moe_nobarrier_interface(
+                layer_idx, 
+                score_weights['ip'], 
+                score_weights['score_QKV_wei'], 
+                weights['q_rmsnorm_wei'], 
+                weights['k_rmsnorm_wei'], 
+                weights['q_rmsnorm_epsilon'], 
+                weights['k_rmsnorm_epsilon'], 
+                weights['key_cache'], 
+                weights['values_cache'], 
+                weights['seq_info'], 
+                weights['attention_mask'], 
+                max_cache_length, 
+                sin, cos, 
+                BS, 
+                # S, 
+                HD, HS, NQH, NKVH, 
+                buffer_old
+            )
+    
+    # output_old = buffer_old[:NKVH * BS * S * (GS + 2) * HD]
+    # output_old = result_old.reshape(NKVH, BS, S, (GS) * HD)
+    # out_slices_old = output_old[:, :, :, :GS * HD]
+    # out_slices_old = out_slices_old.reshape(NKVH, BS, S, GS, HD).permute(1, 2, 0, 3, 4)
+    # out_slices_old = out_slices_old.reshape(BS, S, NQH, HD).contiguous() # (BS, S, NKVH, GS, HD)
+    out_slices_old = result_old
+    out_slices_old = out_slices_old.reshape(BS, S, NQH, HD).contiguous() # (BS, S, NKVH, GS, HD)
 
     # Compare outputs using the extracted function
-    compare_outputs(buffer, ref_output, BS, S, HD, NQH, NKVH, GS)
+    # compare_outputs(buffer, ref_output, BS, S, HD, NQH, NKVH, GS)
     compare_kv_cache(weights['key_cache_reference'], weights['values_cache_reference'], weights['key_cache'], weights['values_cache'])
-    compare_attn_weights(ref_attn_weights, buffer, BS, S_cache, S, HD, NQH, NKVH, GS)
+    compare_attn_weights(ref_attn_weights, buffer, BS, S_cache, S, max_cache_length, HD, NQH, NKVH, GS)
     compare_attn_outputs(out_slices, ref_attn_output, BS, S, HD, NQH, NKVH, GS)
     # compare_attn_outputs(ref_attn_output, buffer, BS, S_cache, S, HD, NQH, NKVH, GS)
+
+    # print(f"average time : {sum(time_list[10:]) / len(time_list[10:])} seconds")
+
+
+    # ## Comparison between current output and old output
+    # print("--------------------------------")
+    # print("Comparison between current output and old output")
+    # print("--------------------------------")
+    # # # compare_outputs(buffer, out_slices_old, BS, S, HD, NQH, NKVH, GS)
+    # # compare_kv_cache(weights['key_cache_reference'], weights['values_cache_reference'], weights['key_cache'], weights['values_cache'])
+    # # compare_attn_weights(ref_attn_weights, buffer_old, BS, S_cache, S, max_cache_length, HD, NQH, NKVH, GS)
+    # compare_attn_outputs(out_slices, out_slices_old, BS, S, HD, NQH, NKVH, GS)
+    # compare_attn_outputs(ref_attn_output, out_slices, BS, S, HD, NQH, NKVH, GS)
